@@ -6,13 +6,14 @@ from collections.abc import Generator
 
 import pytest
 
-from tests.tool_parsers.utils import get_function_delta
+from tests.tool_parsers.utils import StreamingToolReconstructor, get_function_delta
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     FunctionCall,
     ToolCall,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.abstract_parser import DelegatingParser
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tokenizers.detokenizer_utils import detokenize_incrementally
 from vllm.tool_parsers.xlam_tool_parser import xLAMToolParser
@@ -562,3 +563,210 @@ def test_extract_tool_calls_non_ascii(xlam_tool_parser, xlam_tokenizer, streamin
 
     assert "北京" in args
     assert "\\u" not in args
+
+
+# Model outputs streamed with several tokens per delta, as speculative
+# decoding (MTP, EAGLE) or --stream-interval > 1 produce them.
+MULTI_TOKEN_OUTPUTS = {
+    "single_tool": """[{"name": "get_current_weather", "arguments": {"city": "Dallas", "state": "TX", "unit": "fahrenheit"}}]""",  # noqa: E501
+    "parallel_tool_calls": """[{"name": "get_current_weather", "arguments": {"city": "Dallas", "state": "TX", "unit": "fahrenheit"}}, {"name": "get_current_weather", "arguments": {"city": "Orlando", "state": "FL", "unit": "fahrenheit"}}]""",  # noqa: E501
+    "three_tools_last_empty": """[{"name": "get_current_weather", "arguments": {"city": "Paris"}}, {"name": "get_current_weather", "arguments": {"city": "London"}}, {"name": "get_time", "arguments": {}}]""",  # noqa: E501
+    "nested_compact": """[{"name":"book_flight","arguments":{"from":"SFO","to":"JFK","passenger":{"first":"Ada","seats":2}}}]""",  # noqa: E501
+    "unicode_parallel": """[{"name": "get_current_weather", "arguments": {"city": "北京"}}, {"name": "get_current_weather", "arguments": {"city": "上海"}}]""",  # noqa: E501
+    "empty_arguments": """[{"name": "get_time", "arguments": {}}]""",
+    "think_tag": """<think>I'll help you with that.</think>[{"name": "get_current_weather", "arguments": {"city": "Dallas", "state": "TX", "unit": "fahrenheit"}}]""",  # noqa: E501
+    "tool_calls_tag": """[TOOL_CALLS][{"name": "get_current_weather", "arguments": {"city": "Dallas", "state": "TX", "unit": "fahrenheit"}}]""",  # noqa: E501
+    "tool_call_xml_tags": """I can help with that.<tool_call>[{"name": "get_current_weather", "arguments": {"city": "Dallas", "state": "TX", "unit": "fahrenheit"}}]</tool_call>""",  # noqa: E501
+}
+
+# 1 is the control; 10_000 delivers the whole output in a single delta.
+TOKENS_PER_DELTA = [1, 2, 3, 4, 5, 8, 16, 10_000]
+
+
+def multi_token_deltas(
+    tokenizer: TokenizerLike, model_output: str, tokens_per_delta: int
+) -> list[tuple[str, list[int]]]:
+    """Split model_output into (delta_text, delta_token_ids) pairs that carry
+    tokens_per_delta tokens each, detokenized incrementally like the engine."""
+    token_ids = tokenizer.encode(model_output, add_special_tokens=False)
+    texts: list[str] = []
+    prev_tokens = None
+    prefix_offset = read_offset = 0
+    for i in range(len(token_ids)):
+        new_tokens, text, prefix_offset, read_offset = detokenize_incrementally(
+            tokenizer=tokenizer,
+            all_input_ids=token_ids[: i + 1],
+            prev_tokens=prev_tokens,
+            prefix_offset=prefix_offset,
+            read_offset=read_offset,
+            skip_special_tokens=False,
+            spaces_between_special_tokens=True,
+        )
+        prev_tokens = prev_tokens + new_tokens if prev_tokens else new_tokens
+        texts.append(text)
+    return [
+        (
+            "".join(texts[i : i + tokens_per_delta]),
+            token_ids[i : i + tokens_per_delta],
+        )
+        for i in range(0, len(token_ids), tokens_per_delta)
+    ]
+
+
+def assert_same_tool_calls_as_non_streaming(
+    streamed: list[ToolCall], model_output: str, tokenizer: TokenizerLike
+):
+    expected = xLAMToolParser(tokenizer).extract_tool_calls(model_output, None)
+    assert expected.tools_called
+    assert [call.function.name for call in streamed] == [
+        call.function.name for call in expected.tool_calls
+    ]
+    for call, expected_call in zip(streamed, expected.tool_calls):
+        # Every streamed arguments string must be valid JSON on its own.
+        assert json.loads(call.function.arguments) == json.loads(
+            expected_call.function.arguments
+        ), call.function.arguments
+
+
+@pytest.mark.parametrize("tokens_per_delta", TOKENS_PER_DELTA)
+@pytest.mark.parametrize(
+    "model_output", MULTI_TOKEN_OUTPUTS.values(), ids=MULTI_TOKEN_OUTPUTS.keys()
+)
+def test_streaming_multi_token_deltas_match_non_streaming(
+    xlam_tool_parser, xlam_tokenizer, model_output, tokens_per_delta
+):
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    reconstructor = StreamingToolReconstructor(assert_one_tool_per_delta=False)
+    previous_text = ""
+    previous_token_ids: list[int] = []
+    for delta_text, delta_token_ids in multi_token_deltas(
+        xlam_tokenizer, model_output, tokens_per_delta
+    ):
+        current_text = previous_text + delta_text
+        current_token_ids = previous_token_ids + delta_token_ids
+        delta = xlam_tool_parser.extract_tool_calls_streaming(
+            previous_text,
+            current_text,
+            delta_text,
+            previous_token_ids,
+            current_token_ids,
+            delta_token_ids,
+            request=request,
+        )
+        if delta is not None and (delta.content is not None or delta.tool_calls):
+            reconstructor.append_delta(delta)
+        previous_text = current_text
+        previous_token_ids = current_token_ids
+
+    assert_same_tool_calls_as_non_streaming(
+        reconstructor.tool_calls, model_output, xlam_tokenizer
+    )
+
+
+@pytest.mark.parametrize("tokens_per_delta", TOKENS_PER_DELTA)
+@pytest.mark.parametrize(
+    "model_output",
+    [MULTI_TOKEN_OUTPUTS[k] for k in ("single_tool", "parallel_tool_calls")],
+    ids=["single_tool", "parallel_tool_calls"],
+)
+def test_parse_delta_multi_token_deltas_match_non_streaming(
+    xlam_tokenizer, model_output, tokens_per_delta
+):
+    """Same check through DelegatingParser.parse_delta, which also appends
+    any arguments the tool parser reports as unstreamed to the last delta."""
+    streamed = stream_through_parse_delta(
+        xlam_tokenizer, model_output, tokens_per_delta, ["get_current_weather"]
+    )
+    assert_same_tool_calls_as_non_streaming(streamed, model_output, xlam_tokenizer)
+
+
+def stream_through_parse_delta(
+    tokenizer: TokenizerLike,
+    model_output: str,
+    tokens_per_delta: int,
+    tool_names: list[str],
+    separate_finish: bool = False,
+) -> list[ToolCall]:
+    """Stream model_output through DelegatingParser.parse_delta. The finish
+    flag is set on the last delta, or on an extra empty delta."""
+
+    class XLAMParser(DelegatingParser):
+        tool_parser_cls = xLAMToolParser
+
+    parser = XLAMParser(tokenizer)
+    request = ChatCompletionRequest(
+        model=MODEL,
+        messages=[],
+        tool_choice="auto",
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+            for name in dict.fromkeys(tool_names)
+        ],
+    )
+    reconstructor = StreamingToolReconstructor(assert_one_tool_per_delta=False)
+    deltas = multi_token_deltas(tokenizer, model_output, tokens_per_delta)
+    if separate_finish:
+        deltas.append(("", []))
+    for i, (delta_text, delta_token_ids) in enumerate(deltas):
+        delta = parser.parse_delta(
+            delta_text,
+            delta_token_ids,
+            request,
+            prompt_token_ids=[] if i == 0 else None,
+            finished=i == len(deltas) - 1,
+        )
+        if delta is not None and (delta.content is not None or delta.tool_calls):
+            reconstructor.append_delta(delta)
+    return reconstructor.tool_calls
+
+
+# Tool calls with an argument that is itself called "name". Only the "name"
+# keys of the call objects name a tool, at any chunking.
+NAME_ARGUMENT_CALLS = {
+    "alone": [("add_user", {"name": "Bob"})],
+    "first": [("add_user", {"name": "Bob", "age": 3, "admin": True})],
+    "last": [("add_user", {"age": 3, "admin": False, "name": "Bob"})],
+    "nested": [("add_users", {"team": {"name": "core"}, "users": [{"name": "Bob"}]})],
+    "string_value": [("log", {"text": '"name": "x"', "level": 2})],
+    "two_calls_first": [
+        ("add_user", {"name": "Bob"}),
+        ("get_weather", {"city": "Paris"}),
+    ],
+    "two_calls_second": [
+        ("get_weather", {"city": "Paris"}),
+        ("add_user", {"name": "Bob"}),
+    ],
+    "three_calls": [
+        ("add_user", {"name": "Bob"}),
+        ("rename", {"old": {"name": "Ann"}, "name": "Cy"}),
+        ("add_user", {"age": 3, "name": "Dee"}),
+    ],
+}
+
+
+@pytest.mark.parametrize("separate_finish", [False, True], ids=["last", "separate"])
+@pytest.mark.parametrize("tokens_per_delta", [1, 2, 3, 5, 8, 10_000])
+@pytest.mark.parametrize(
+    "calls", NAME_ARGUMENT_CALLS.values(), ids=NAME_ARGUMENT_CALLS.keys()
+)
+def test_parse_delta_argument_called_name(
+    xlam_tokenizer, calls, tokens_per_delta, separate_finish
+):
+    model_output = json.dumps([{"name": n, "arguments": a} for n, a in calls])
+    streamed = stream_through_parse_delta(
+        xlam_tokenizer,
+        model_output,
+        tokens_per_delta,
+        [name for name, _ in calls],
+        separate_finish,
+    )
+    assert [
+        (call.function.name, json.loads(call.function.arguments)) for call in streamed
+    ] == calls
+    assert_same_tool_calls_as_non_streaming(streamed, model_output, xlam_tokenizer)

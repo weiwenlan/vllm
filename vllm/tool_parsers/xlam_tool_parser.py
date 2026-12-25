@@ -29,6 +29,47 @@ from vllm.utils import random_uuid
 
 logger = init_logger(__name__)
 
+# A JSON string (group 1 is set once it is closed) or a bracket.
+_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(")?|[{}\[\]]')
+_KEY_COLON = re.compile(r"\s*:")
+
+
+def _tool_name_key_offsets(text: str) -> list[int]:
+    """Return the offsets of the "name" keys that name a tool call.
+
+    A key counts only if its object is an element of an array (or a bare
+    object) and it is not inside a call's "arguments", so an argument that is
+    itself called "name" is not taken for the next tool call.
+    """
+    offsets: list[int] = []
+    # One entry per open bracket: (bracket, inside a call's arguments).
+    stack: list[tuple[str, bool]] = []
+    arguments_next = False
+    for token in _JSON_TOKEN.finditer(text):
+        char = token.group()[0]
+        if char == '"':
+            if token.group(1) is None:
+                break  # The string is not closed yet.
+            at_call_level = (
+                bool(stack)
+                and stack[-1] == ("{", False)
+                and (len(stack) == 1 or stack[-2][0] == "[")
+            )
+            is_key = _KEY_COLON.match(text, token.end()) is not None
+            key = token.group()[1:-1] if at_call_level and is_key else None
+            if key == "name":
+                offsets.append(token.start())
+            arguments_next = key == "arguments"
+        elif char in "{[":
+            in_arguments = arguments_next or bool(stack and stack[-1][1])
+            stack.append((char, in_arguments))
+            arguments_next = False
+        else:
+            if stack:
+                stack.pop()
+            arguments_next = False
+    return offsets
+
 
 class xLAMToolParser(ToolParser):
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -38,7 +79,9 @@ class xLAMToolParser(ToolParser):
         self.prev_tool_calls: list[dict] = []
         self.current_tool_id = -1
         self.current_tool_name_sent = False
-        self.streamed_args: list[str] = []  # Track arguments sent for each tool
+        # Track arguments sent for each tool. Shared with streamed_args_for_tool
+        # so get_remaining_unstreamed_args() does not resend streamed args.
+        self.streamed_args: list[str] = self.streamed_args_for_tool
 
         # For backward compatibility with tests
         self.current_tools_sent: list[bool] = []
@@ -185,7 +228,7 @@ class xLAMToolParser(ToolParser):
                 tools_called=False, tool_calls=[], content=model_output
             )
 
-    def extract_tool_calls_streaming(
+    def _extract_tool_calls_streaming_step(
         self,
         previous_text: str,
         current_text: str,
@@ -196,7 +239,8 @@ class xLAMToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> Union[DeltaMessage, None]:
         """
-        Extract tool calls for streaming mode.
+        Emit at most one streaming update (a tool name, "{", or the rest of
+        the arguments) for the current text.
         """
         # First, check for a definitive start of a tool call block.
         # This prevents premature parsing of incomplete output.
@@ -323,9 +367,14 @@ class xLAMToolParser(ToolParser):
                     ):
                         search_text = potential_json
 
-            # Try to find complete tool names first
-            name_pattern = r'"name"\s*:\s*"([^"]+)"'
-            name_matches = list(re.finditer(name_pattern, search_text))
+            # Try to find complete tool names first. Only the "name" keys of the
+            # tool call objects count, not a "name" inside the arguments.
+            name_pattern = re.compile(r'"name"\s*:\s*"([^"]+)"')
+            name_matches = [
+                match
+                for offset in _tool_name_key_offsets(search_text)
+                if (match := name_pattern.match(search_text, offset))
+            ]
             tool_count = len(name_matches)
 
             # If no complete tool names found, check for partial tool names
@@ -556,3 +605,72 @@ class xLAMToolParser(ToolParser):
             logger.exception(f"Error in streaming tool calls: {e}")
             # If we encounter an error, just return the delta text as regular content
             return DeltaMessage(content=delta_text)
+
+    def extract_tool_calls_streaming(
+        self,
+        previous_text: str,
+        current_text: str,
+        delta_text: str,
+        previous_token_ids: Sequence[int],
+        current_token_ids: Sequence[int],
+        delta_token_ids: Sequence[int],
+        request: ChatCompletionRequest,
+    ) -> Union[DeltaMessage, None]:
+        """
+        Extract tool calls for streaming mode.
+        """
+        args = (previous_token_ids, current_token_ids, delta_token_ids, request)
+        if len(delta_token_ids) <= 1:
+            return self._extract_tool_calls_streaming_step(
+                previous_text, current_text, delta_text, *args
+            )
+
+        # A delta with several tokens (speculative decoding, stream intervals)
+        # can need several step updates, but a step emits only one. Replay the
+        # delta in prefixes and drain each one: first the text already seen
+        # (to flush arguments left pending), then up to each new tool "name",
+        # so the current tool's arguments are sent before the next tool starts.
+        cuts = [len(previous_text)]
+        cuts += [
+            offset
+            for offset in _tool_name_key_offsets(current_text)
+            if offset > len(previous_text)
+        ]
+        cuts.append(len(current_text))
+
+        content: Optional[str] = None
+        tool_calls: dict[int, DeltaToolCall] = {}
+        prev_prefix = previous_text
+        for cut in cuts:
+            prefix = current_text[:cut]
+            segment = prefix[len(prev_prefix) :]
+            while True:
+                delta = self._extract_tool_calls_streaming_step(
+                    prev_prefix, prefix, segment, *args
+                )
+                if delta is None:
+                    break
+                if delta.content is not None:
+                    content = (content or "") + delta.content
+                if not delta.tool_calls:
+                    break
+                for tool_call in delta.tool_calls:
+                    merged = tool_calls.get(tool_call.index)
+                    if merged is None:
+                        tool_calls[tool_call.index] = tool_call.model_copy(deep=True)
+                        continue
+                    function = tool_call.function
+                    if function is not None and function.arguments:
+                        merged.function = merged.function or DeltaFunctionCall()
+                        merged.function.arguments = (
+                            merged.function.arguments or ""
+                        ) + function.arguments
+                # Each update advances the parser state, so this terminates.
+                prev_prefix, segment = prefix, ""
+            prev_prefix = prefix
+
+        if not tool_calls:
+            return None if content is None else DeltaMessage(content=content)
+        return DeltaMessage(
+            content=content or None, tool_calls=list(tool_calls.values())
+        )
